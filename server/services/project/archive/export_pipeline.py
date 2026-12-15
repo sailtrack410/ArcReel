@@ -32,7 +32,14 @@ from lib.asset_library.links import (
     ArchivedLink,
     LinkHolder,
 )
-from lib.infra.content_digest import digest_stream, sha256_file
+from lib.infra.content_digest import (
+    CHUNK_BYTES,
+    cached_file_digest,
+    digest_stream,
+    file_identity,
+    remember_file_digest,
+    sha256_file,
+)
 from lib.infra.path_safety import try_safe_join
 from lib.infra.project_write_journal import is_history_database_name
 from lib.material.formal_objects import (
@@ -576,14 +583,27 @@ class ProjectArchiveExporter(ProjectArchiveImportRepairer):
                 destination_path = destination_dir / filename
                 destination_path.parent.mkdir(parents=True, exist_ok=True)
                 with source_path.open("rb") as source, destination_path.open("wb") as destination:
+                    opened_stat = os.fstat(source.fileno())
+                    cached = cached_file_digest(opened_stat)
+                    if cached is not None:
+                        shutil.copyfileobj(source, destination, CHUNK_BYTES)
+                        hexdigest = cached
+                    else:
 
-                    def _copy_chunk(size: int, source=source, destination=destination) -> bytes:
-                        chunk = source.read(size)
-                        destination.write(chunk)
-                        return chunk
+                        def _copy_chunk(size: int, source=source, destination=destination) -> bytes:
+                            chunk = source.read(size)
+                            destination.write(chunk)
+                            return chunk
 
-                    hexdigest, _size, _content = digest_stream(_copy_chunk)
+                        hexdigest, _size, _content = digest_stream(_copy_chunk)
+                    completed_stat = os.fstat(source.fileno())
                 shutil.copystat(source_path, destination_path, follow_symlinks=False)
+                if (
+                    file_identity(opened_stat) == file_identity(completed_stat)
+                    and opened_stat.st_ctime_ns == completed_stat.st_ctime_ns
+                ):
+                    remember_file_digest(opened_stat, hexdigest)
+                remember_file_digest(destination_path.stat(), hexdigest)
                 copied.append(((relative_dir / filename).as_posix(), hexdigest))
         return tuple(copied)
 
